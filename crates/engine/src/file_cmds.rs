@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use texturecraft_core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_core::{NormalFormat, PROJECT_EXT};
-use texturecraft_core::{Project, TextureSet};
 use texturecraft_formats::PlannedFile;
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_formats::mesh_import::{MeshUvSource, import_mesh_geometry};
@@ -287,6 +287,22 @@ impl Session {
         if imported.report.uv_sets > 1 {
             session.log.info("Importer", format!("Imported {} UV sets. The first is used for painting.", imported.report.uv_sets));
         }
+        if imported.report.uvs_generated {
+            // The embedded textures were made for the file's UVs, not the generated ones
+            for m in &imported.materials {
+                session.log.warn(
+                    "Importer",
+                    format!("the embedded textures of {} were not applied: the UVs were generated, so the textures would not line up", m.material),
+                );
+            }
+        } else {
+            // Every texture stays decoded: together they share Max RAM for file work
+            let mut remaining_bytes = crate::materialx_cmds::file_work_budget();
+            for m in &imported.materials {
+                session.apply_material_textures(m, &mut remaining_bytes);
+            }
+        }
+        session.sync_images();
         session.log.info(
             "Importer",
             format!(
@@ -299,6 +315,68 @@ impl Session {
         );
 
         Ok(session)
+    }
+
+    /// A fill layer at the bottom of the texture set of material `m`, from the PBR textures the
+    /// mesh file embedded for it (stored as image resources). Textures that cannot be used, or that
+    /// do not fit in `remaining_bytes`, are logged; a material without textures changes nothing.
+    fn apply_material_textures(&mut self, m: &texturecraft_formats::MaterialTextures, remaining_bytes: &mut u64) {
+        let Some(ts) = self.mesh.materials.iter().position(|n| *n == m.material).and_then(|i| self.texture_set_of_material(i)) else { return };
+        let maps = m.maps(*remaining_bytes);
+        self.log.warnings("Importer", maps.warnings);
+        if maps.images.is_empty() && maps.values.is_empty() {
+            return;
+        }
+        let stem = texturecraft_formats::sanitize_resource_name(&m.material);
+        let mut fill = Fill::default();
+        let mut channels: Vec<Channel> = Vec::new();
+        for (c, bytes, ext) in maps.images {
+            let file_name = format!("{stem}_{}.{ext}", c.id());
+            match self.add_material_texture(&file_name, bytes, remaining_bytes) {
+                Ok(name) => {
+                    // glTF normal maps are OpenGL (+Y up), the convention of `Source::image`.
+                    fill.sources.insert(c, Source::image(name));
+                    channels.push(c);
+                }
+                Err(e) => self.log.warn("Importer", format!("the {} texture of {}: {e}", c.id(), m.material)),
+            }
+        }
+        for (c, v) in maps.values {
+            fill.sources.entry(c).or_insert(Source::Uniform(v));
+            if !channels.contains(&c) {
+                channels.push(c);
+            }
+        }
+        if fill.sources.is_empty() {
+            return;
+        }
+        for &c in &channels {
+            if let Err(e) = crate::set_cmds::add_channel(self, ts, c) {
+                self.log.warn("Importer", format!("the {} channel of {}: {e}", c.id(), m.material));
+            }
+        }
+        let id = self.doc.project.alloc_id();
+        let name = self.doc.project.next_layer_name(ts, &m.material);
+        self.doc.project.layers.insert(id, Layer::new(id, name, LayerKind::Fill(fill), &channels));
+        match self.doc.project.texture_set_mut(ts) {
+            Ok(set) => set.stack.insert(0, id),
+            Err(e) => self.log.warn("Importer", format!("the textures of {}: {e}", m.material)),
+        }
+    }
+
+    /// Add an embedded texture as an image resource if its bytes and decoded pixels fit in
+    /// `remaining_bytes`, and take what it keeps from them; returns the resource's name.
+    fn add_material_texture(&mut self, file_name: &str, bytes: Vec<u8>, remaining_bytes: &mut u64) -> Result<String> {
+        let (retained, peak) = texturecraft_formats::image_pixel_bytes(&bytes, 0).map_err(fe)?;
+        let left = remaining_bytes
+            .checked_sub(bytes.len() as u64)
+            .filter(|left| *left >= peak)
+            .ok_or_else(|| EngineError::Other("the decoded image exceeds Max RAM for file work".into()))?;
+
+        let name = self.add_image_resource(file_name, bytes)?;
+        *remaining_bytes = left - retained;
+
+        Ok(name)
     }
 
     /// Open a `.tcraft` project from bytes.
@@ -1597,6 +1675,37 @@ mod tests {
         crate::execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
 
         assert!(session.log.iter().any(|entry| entry.message.contains("Replayed 1 recorded paint strokes")));
+    }
+
+    /// Embedded textures share one allowance: each takes its bytes and pixels from it, and one
+    /// that no longer fits is logged and left out while the rest of its material is applied.
+    #[test]
+    fn embedded_textures_stop_at_the_import_memory() {
+        let png = |value: u8| texturecraft_formats::rgba8_png(4, 4, &[[value, value, value, 255]; 16]).unwrap();
+        let (color, normal) = (png(200), png(128));
+        let material = texturecraft_formats::MaterialTextures {
+            material: "M".into(),
+            base_color_image: Some(color.clone()),
+            normal_image: Some(normal.clone()),
+            ..Default::default()
+        };
+        let need = |bytes: &[u8]| {
+            let (retained, peak) = texturecraft_formats::image_pixel_bytes(bytes, 0).unwrap();
+            (bytes.len() as u64 + retained, bytes.len() as u64 + peak)
+        };
+        let enough = need(&color).0 + need(&normal).1;
+
+        let apply = |mut remaining: u64| {
+            let obj = b"usemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
+            let mut session = Session::from_mesh_bytes("m.obj", obj, 128, "M").unwrap();
+            session.apply_material_textures(&material, &mut remaining);
+            let LayerKind::Fill(fill) = &session.doc.project.layers[&session.doc.project.texture_sets[0].stack[0]].kind else { panic!("no fill layer") };
+            let warned = session.log.iter().any(|entry| entry.message.contains("normal texture of M") && entry.message.contains("Max RAM for file work"));
+            (fill.sources.contains_key(&Channel::BaseColor), fill.sources.contains_key(&Channel::Normal), warned, remaining)
+        };
+
+        assert_eq!(apply(enough), (true, true, false, need(&normal).1 - need(&normal).0));
+        assert_eq!(apply(enough - 1), (true, false, true, need(&normal).1 - 1));
     }
 
     /// `file.new` keeps the cameras stored in the mesh file unless `importCameras` is false.
