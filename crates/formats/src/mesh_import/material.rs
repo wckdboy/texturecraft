@@ -130,9 +130,9 @@ fn extension_of(bytes: &[u8]) -> &'static str {
     craft::image_codecs::detect(bytes).and_then(|f| f.extensions().first().copied()).unwrap_or("png")
 }
 
-/// Bytes per texel a changed map holds beside the decoded image: its RGBA8 texels, and the copy
-/// the PNG encoder reads.
-const CHANGED_MAP_TEXEL_BYTES: u64 = 8;
+/// Bytes per texel a changed map holds beside the decoded image: its RGBA8 texels, or its 16-bit
+/// gray ones and the copy the PNG encoder reads.
+const CHANGED_MAP_TEXEL_BYTES: u64 = 4;
 
 /// Decode an embedded image if its pixels and the map made from them fit in `max_bytes`,
 /// checked from the header before any pixel is decoded.
@@ -161,25 +161,26 @@ fn occlusion_png(img: &crate::DecodedImage, strength: f32) -> Result<(Vec<u8>, &
     Ok((crate::gray16_png(img.width, img.height, values)?, "png"))
 }
 
-/// An sRGB color texture times a linear `factor` (alpha times its alpha), as an RGBA8 PNG.
+/// The RGBA8 texels `texel` makes of `img`, as a PNG.
+fn rgba8_map(img: &crate::DecodedImage, texel: impl Fn(&[f32; 4]) -> [f32; 4]) -> Result<(Vec<u8>, &'static str)> {
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(img.rgba.len()).map_err(|error| crate::FormatError::TooLarge(error.to_string()))?;
+    pixels.extend(img.rgba.iter().map(|p| texel(p).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)));
+
+    Ok((crate::rgba8_png(img.width, img.height, pixels)?, "png"))
+}
+
+/// A color texture times a linear `factor` (alpha times its alpha), as an sRGB RGBA8 PNG.
 fn scaled_color(bytes: &[u8], factor: Vec4, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
     let img = decode(bytes, max_bytes)?;
     // Not clamped to 1: an emissive strength scales the texture up (the stored texel still is)
     let f = factor.to_array().map(|v| if v.is_finite() { v.max(0.0) } else { 1.0 });
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut pixels = Vec::with_capacity(img.rgba.len());
-    for p in &img.rgba {
-        let mut out = [0u8; 4];
-        for (k, out) in out.iter_mut().enumerate().take(3) {
-            let linear = if img.srgb { srgb_to_linear(p[k]) } else { p[k] };
-            let scaled = linear * f[k];
-            *out = byte(if img.srgb { linear_to_srgb(scaled) } else { scaled });
-        }
-        // Alpha is linear in every encoding.
-        out[3] = byte(p[3] * f[3]);
-        pixels.push(out);
-    }
-    Ok((crate::rgba8_png(img.width, img.height, &pixels)?, "png"))
+    let color = |v: f32, factor: f32| {
+        let linear = if img.srgb { srgb_to_linear(v) } else { v };
+        linear_to_srgb(linear * factor)
+    };
+    // Alpha is linear in every encoding.
+    rgba8_map(&img, |p| [color(p[0], f[0]), color(p[1], f[1]), color(p[2], f[2]), p[3] * f[3]])
 }
 
 /// A normal map with glTF's `scale` applied to its tangent-space x and y (stored packed as
@@ -190,13 +191,10 @@ fn scaled_normal(bytes: &[u8], scale: f32, max_bytes: u64) -> Result<(Vec<u8>, &
     }
     let img = decode(bytes, max_bytes)?;
     let s = if scale.is_finite() { scale.max(0.0) } else { 1.0 };
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut pixels = Vec::with_capacity(img.rgba.len());
-    for p in &img.rgba {
+    rgba8_map(&img, |p| {
         // glTF: normalize((stored * 2 - 1) * (scale, scale, 1)), so the direction survives a
         // scale above 1. The data map is read raw (no sRGB linearization); alpha passes through.
         let n = Vec3::new((p[0] * 2.0 - 1.0) * s, (p[1] * 2.0 - 1.0) * s, p[2] * 2.0 - 1.0).try_normalize().unwrap_or(Vec3::Z);
-        pixels.push([byte(n.x * 0.5 + 0.5), byte(n.y * 0.5 + 0.5), byte(n.z * 0.5 + 0.5), byte(p[3])]);
-    }
-    Ok((crate::rgba8_png(img.width, img.height, &pixels)?, "png"))
+        [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, p[3]]
+    })
 }

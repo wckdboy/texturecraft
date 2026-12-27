@@ -319,14 +319,12 @@ impl Session {
 
     /// A fill layer at the bottom of the texture set of material `m`, from the PBR textures the
     /// mesh file embedded for it (stored as image resources). Textures that cannot be used, or that
-    /// do not fit in `remaining_bytes`, are logged; a material without textures changes nothing.
+    /// do not fit in `remaining_bytes`, are logged; a material none of whose textures can be used
+    /// changes nothing.
     fn apply_material_textures(&mut self, m: &texturecraft_formats::MaterialTextures, remaining_bytes: &mut u64) {
         let Some(ts) = self.mesh.materials.iter().position(|n| *n == m.material).and_then(|i| self.texture_set_of_material(i)) else { return };
         let maps = m.maps(*remaining_bytes);
         self.log.warnings("Importer", maps.warnings);
-        if maps.images.is_empty() && maps.values.is_empty() {
-            return;
-        }
         let stem = texturecraft_formats::sanitize_resource_name(&m.material);
         let mut fill = Fill::default();
         let mut channels: Vec<Channel> = Vec::new();
@@ -341,14 +339,14 @@ impl Session {
                 Err(e) => self.log.warn("Importer", format!("the {} texture of {}: {e}", c.id(), m.material)),
             }
         }
+        if fill.sources.is_empty() {
+            return;
+        }
         for (c, v) in maps.values {
             fill.sources.entry(c).or_insert(Source::Uniform(v));
             if !channels.contains(&c) {
                 channels.push(c);
             }
-        }
-        if fill.sources.is_empty() {
-            return;
         }
         for &c in &channels {
             if let Err(e) = crate::set_cmds::add_channel(self, ts, c) {
@@ -1681,7 +1679,7 @@ mod tests {
     /// that no longer fits is logged and left out while the rest of its material is applied.
     #[test]
     fn embedded_textures_stop_at_the_import_memory() {
-        let png = |value: u8| texturecraft_formats::rgba8_png(4, 4, &[[value, value, value, 255]; 16]).unwrap();
+        let png = |value: u8| texturecraft_formats::rgba8_png(4, 4, vec![[value, value, value, 255]; 16]).unwrap();
         let (color, normal) = (png(200), png(128));
         let material = texturecraft_formats::MaterialTextures {
             material: "M".into(),
@@ -1699,13 +1697,14 @@ mod tests {
             let obj = b"usemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
             let mut session = Session::from_mesh_bytes("m.obj", obj, 128, "M").unwrap();
             session.apply_material_textures(&material, &mut remaining);
-            let LayerKind::Fill(fill) = &session.doc.project.layers[&session.doc.project.texture_sets[0].stack[0]].kind else { panic!("no fill layer") };
+            let LayerKind::Fill(fill) = &session.doc.project.layers[&session.doc.project.texture_sets[0].stack[0]].kind else { return None };
             let warned = session.log.iter().any(|entry| entry.message.contains("normal texture of M") && entry.message.contains("Max RAM for file work"));
-            (fill.sources.contains_key(&Channel::BaseColor), fill.sources.contains_key(&Channel::Normal), warned, remaining)
+            Some((fill.sources.contains_key(&Channel::BaseColor), fill.sources.contains_key(&Channel::Normal), warned, remaining))
         };
 
-        assert_eq!(apply(enough), (true, true, false, need(&normal).1 - need(&normal).0));
-        assert_eq!(apply(enough - 1), (true, false, true, need(&normal).1 - 1));
+        assert_eq!(apply(enough), Some((true, true, false, need(&normal).1 - need(&normal).0)));
+        assert_eq!(apply(enough - 1), Some((true, false, true, need(&normal).1 - 1)));
+        assert_eq!(apply(0), None, "without one usable texture, the factors alone make no layer");
     }
 
     /// `file.new` keeps the cameras stored in the mesh file unless `importCameras` is false.

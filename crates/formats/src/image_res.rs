@@ -327,12 +327,12 @@ pub fn rgba16_resource(width: u32, height: u32, samples: &[u16]) -> Result<(Vec<
 
 /// PNG bytes of an RGBA8 image (`width × height`, top row first): a colour map scaled by a
 /// material factor, or a normal map with its scale applied.
-pub fn rgba8_png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Result<Vec<u8>> {
+pub fn rgba8_png(width: u32, height: u32, pixels: Vec<[u8; 4]>) -> Result<Vec<u8>> {
     if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
         return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
     }
 
-    let image = Image::from_u8(width, height, ChannelLayout::Rgba, pixels.as_flattened().to_vec()).map_err(|error| FormatError::Invalid(error.to_string()))?;
+    let image = Image::from_u8(width, height, ChannelLayout::Rgba, pixels.into_flattened()).map_err(|error| FormatError::Invalid(error.to_string()))?;
     encode_resource_png(&image)
 }
 

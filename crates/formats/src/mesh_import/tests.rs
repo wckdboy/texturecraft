@@ -1176,7 +1176,7 @@ fn a_texture_beyond_the_import_memory_is_left_out_with_a_warning() {
         let maps = m.maps(max_bytes);
         (maps.images.iter().map(|(c, _, _)| *c).collect::<Vec<_>>(), maps.warnings)
     };
-    let (_, needed) = crate::image_pixel_bytes(m.metallic_roughness_image.as_deref().unwrap(), 8).unwrap();
+    let (_, needed) = crate::image_pixel_bytes(m.metallic_roughness_image.as_deref().unwrap(), 4).unwrap();
 
     assert_eq!(channels(needed), (vec![Channel::BaseColor, Channel::Metallic, Channel::Roughness], Vec::new()));
     let (kept, warnings) = channels(needed - 1);
@@ -1200,6 +1200,23 @@ fn normal_scale_above_one_keeps_the_direction() {
     let (x0, z0) = (unpack(230), unpack(204));
     assert!(x / z > 2.0 * x0 / z0 * 0.9, "x/z doubles with the scale: {p:?}");
     assert!(z < z0, "the scaled normal tilts away from straight out: {p:?}");
+}
+
+/// The changed map is an 8-bit PNG, read as sRGB: a texture of linear floats is encoded for it.
+#[test]
+fn a_linear_color_texture_is_stored_as_srgb() {
+    use texturecraft_core::Channel;
+
+    let mut exr = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::from(image::Rgba32FImage::from_pixel(1, 1, image::Rgba([0.5, 0.5, 0.5, 1.0])))
+        .write_to(&mut exr, image::ImageFormat::OpenExr)
+        .unwrap();
+    let m =
+        MaterialTextures { material: "L".into(), base_color_image: Some(exr.into_inner()), base_color: Vec4::new(0.5, 0.5, 0.5, 1.0), ..Default::default() };
+    let maps = m.maps(u64::MAX);
+    let bytes = maps.images.iter().find(|(c, _, _)| *c == Channel::BaseColor).map(|(_, b, _)| b.clone()).expect("a base color map");
+    let stored = f32::from(image::load_from_memory(&bytes).unwrap().into_rgba8().get_pixel(0, 0).0[0]) / 255.0;
+    assert!((texturecraft_texel::srgb_to_linear(stored) - 0.25).abs() < 0.01, "0.5 times 0.5 linear, stored as {stored}");
 }
 
 /// Occlusion strength blends toward no occlusion: 0 is white, 1 the texture's red.
